@@ -1,0 +1,12 @@
+SEED = 42
+NUM_CLASSES = 8
+NUM_FOLDS = 5
+IMG_SIZE = 224
+BATCH_SIZE = 64
+EPOCHS = 15
+LR = 3e-4
+WEIGHT_DECAY = 1e-2
+LABEL_SMOOTHING = 0.05
+MODEL_NAME = "convnext_tiny"
+DATA_DIR = "data"
+OUT_DIR = "outputs"
