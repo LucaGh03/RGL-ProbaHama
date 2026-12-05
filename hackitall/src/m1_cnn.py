@@ -12,6 +12,8 @@ if str(ROOT) not in sys.path:
 from src.trainer import run_training
 
 CONFIG = {
+    # Unde rulează codul: "auto" | "local_gpu" | "kaggle_gpu" | "kaggle_tpu"
+    "device_mode": "auto",
     # Nume unic al experimentului (determină numele fișierelor din preds/)
     "exp_name": "m1_convnext_small_224",
     # Alte modele recomandate după ce validezi primul run:
@@ -20,7 +22,12 @@ CONFIG = {
     # - "seresnext50_32x4d"
     "model_name": "convnext_small.fb_in22k_ft_in1k",
     "img_size": 224,
-    "batch_size": 64,  # dacă primești CUDA OutOfMemory, scade la 32
+    "batch_size": 32,
+    "batch_size_by_mode": {
+        "local_gpu": 32,   # RTX 4050 6GB VRAM
+        "kaggle_gpu": 64,  # Kaggle P100 / T4x2
+        "kaggle_tpu": 64,
+    },
     "epochs": 15,
     "warmup_epochs": 2,
     "clean_epochs": 3,  # ultimele 3 epoci fără MixUp (fine-tuning curat)
