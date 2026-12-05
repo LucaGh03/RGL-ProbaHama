@@ -19,6 +19,7 @@ from src.utils import (
     PROJECT_ROOT,
     evaluate_and_report,
     find_data_dir,
+    find_folds_csv,
     load_npz_data,
     save_and_validate_submission,
     seed_everything,
@@ -101,14 +102,14 @@ def main() -> None:
             "Rulați mai întâi cel puțin un model pe toate cele 5 fold-uri (ex: python src/m3_native.py)."
         )
 
-    folds_path = PROJECT_ROOT / "data" / "folds.csv"
-    folds_df = pd.read_csv(folds_path)
-    y_true = folds_df["label"].to_numpy()
-    folds = folds_df["fold"].to_numpy()
-
     data_dir = find_data_dir()
     _, _, _, _, test_ids = load_npz_data(data_dir)
     sample_sub = data_dir / "sample_submission.csv"
+
+    folds_path = find_folds_csv(data_dir)
+    folds_df = pd.read_csv(folds_path)
+    y_true = folds_df["label"].to_numpy()
+    folds = folds_df["fold"].to_numpy()
 
     names: list[str] = []
     oof_logits: list[np.ndarray] = []

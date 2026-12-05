@@ -27,8 +27,11 @@ from src.utils import (
     d4_tta_predict,
     evaluate_and_report,
     find_data_dir,
+    find_folds_csv,
+    get_autocast_context,
     load_npz_data,
     log_experiment,
+    resolve_runtime,
     save_and_validate_submission,
     seed_everything,
 )
@@ -147,19 +150,27 @@ def get_param_groups(
 
 
 @torch.no_grad()
-def _eval_fast(model: nn.Module, loader: DataLoader, device: torch.device, use_amp: bool) -> float:
+def _eval_fast(
+    model: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    use_amp: bool,
+    xm: Any = None,
+) -> float:
     """Evaluare rapidă fără TTA la finalul fiecărei epoci."""
     model.eval()
-    amp_enabled = use_amp and device.type == "cuda"
+    non_blocking = device.type == "cuda"
     preds_all: list[np.ndarray] = []
     targets_all: list[np.ndarray] = []
 
     for images, targets in loader:
-        images = images.to(device, non_blocking=True)
-        with torch.amp.autocast(device_type=device.type, enabled=amp_enabled):
+        images = images.to(device, non_blocking=non_blocking)
+        with get_autocast_context(device, use_amp=use_amp):
             logits = model(images)
         preds_all.append(logits.argmax(dim=1).cpu().numpy())
         targets_all.append(targets.numpy())
+        if xm is not None:
+            xm.mark_step()
 
     return float(accuracy_score(np.concatenate(targets_all), np.concatenate(preds_all)))
 
@@ -184,10 +195,18 @@ def run_training(cfg: dict[str, Any]) -> None:
     seed = int(cfg.get("seed", 42))
     seed_everything(seed)
 
+    rt = resolve_runtime(cfg.get("device_mode", "auto"))
+    device = rt["device"]
+    is_xla = rt["is_xla"]
+    xm = rt["xm"]
+    use_dp = rt["use_dp"]
+    pin_memory = rt["pin_memory"]
+
     exp_name: str = cfg["exp_name"]
     model_name: str = cfg["model_name"]
     img_size: int = int(cfg.get("img_size", 224))
-    batch_size: int = int(cfg.get("batch_size", 64))
+    batch_size_map = cfg.get("batch_size_by_mode", {})
+    batch_size: int = int(batch_size_map.get(rt["mode"], cfg.get("batch_size", 64)))
     epochs: int = int(cfg.get("epochs", 15))
     warmup_epochs: int = int(cfg.get("warmup_epochs", 2))
     clean_epochs: int = int(cfg.get("clean_epochs", 3))
@@ -206,22 +225,19 @@ def run_training(cfg: dict[str, Any]) -> None:
     use_amp: bool = bool(cfg.get("use_amp", True))
     folds_to_run: list[int] = list(cfg.get("folds", [0]))
     pretrained: bool = bool(cfg.get("pretrained", True))
+    num_workers = int(cfg.get("num_workers", rt["num_workers"]))
 
-    default_workers = 0 if os.name == "nt" else 2
-    num_workers = int(cfg.get("num_workers", default_workers))
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Experiment: {exp_name} | Model: {model_name} | Img: {img_size} | Device: {device}")
+    dp_info = f"DataParallel x{torch.cuda.device_count()}" if use_dp else "single-device"
+    print(
+        f"Experiment: {exp_name} | Model: {model_name} | Img: {img_size}\n"
+        f"Runtime: {rt['mode']} ({device}, {dp_info}) | batch_size={batch_size} | workers={num_workers}"
+    )
 
     data_dir = find_data_dir(cfg.get("data_dir"))
     X_train, y_train, _, X_test, test_ids = load_npz_data(data_dir)
 
-    folds_path = PROJECT_ROOT / "data" / "folds.csv"
-    if not folds_path.exists():
-        raise FileNotFoundError(
-            f"Nu am găsit {folds_path}!\n"
-            "Omul 1 trebuie să ruleze mai întâi: python src/00_eda_folds.py"
-        )
+    folds_path = find_folds_csv(data_dir)
+    print(f"Date: {data_dir} | Folds: {folds_path}")
     folds_df = pd.read_csv(folds_path)
     if len(folds_df) != len(X_train):
         raise ValueError(f"folds.csv are {len(folds_df)} rânduri, dar train.npz are {len(X_train)} imagini!")
@@ -242,7 +258,7 @@ def run_training(cfg: dict[str, Any]) -> None:
         batch_size=batch_size * 2,
         shuffle=False,
         num_workers=num_workers,
-        pin_memory=(device.type == "cuda"),
+        pin_memory=pin_memory,
     )
 
     ckpt_dir = PROJECT_ROOT / "checkpoints"
@@ -262,13 +278,13 @@ def run_training(cfg: dict[str, Any]) -> None:
         tr_ds = BloodMNISTDataset(X_train[tr_idx], y_train[tr_idx], transform=train_tf)
         va_ds = BloodMNISTDataset(X_train[va_idx], y_train[va_idx], transform=eval_tf)
 
-        drop_last = use_mixup and len(tr_ds) > batch_size
+        drop_last = (use_mixup or is_xla) and len(tr_ds) > batch_size
         tr_loader = DataLoader(
             tr_ds,
             batch_size=batch_size,
             shuffle=True,
             num_workers=num_workers,
-            pin_memory=(device.type == "cuda"),
+            pin_memory=pin_memory,
             drop_last=drop_last,
         )
         va_loader = DataLoader(
@@ -276,19 +292,20 @@ def run_training(cfg: dict[str, Any]) -> None:
             batch_size=batch_size * 2,
             shuffle=False,
             num_workers=num_workers,
-            pin_memory=(device.type == "cuda"),
+            pin_memory=pin_memory,
         )
 
-        model, _, _ = build_model(
+        raw_model, _, _ = build_model(
             model_name,
             num_classes=num_classes,
             pretrained=pretrained,
             drop_path_rate=drop_path_rate,
         )
-        model.to(device)
+        raw_model.to(device)
 
-        ema = ModelEmaV2(model, decay=ema_decay, device=device) if use_ema else None
-        param_groups = get_param_groups(model, lr=lr, backbone_lr_mult=backbone_lr_mult, weight_decay=weight_decay)
+        ema = ModelEmaV2(raw_model, decay=ema_decay, device=device) if use_ema else None
+        train_model: nn.Module = nn.DataParallel(raw_model) if use_dp else raw_model
+        param_groups = get_param_groups(raw_model, lr=lr, backbone_lr_mult=backbone_lr_mult, weight_decay=weight_decay)
         optimizer = torch.optim.AdamW(param_groups)
 
         steps_per_epoch = max(1, len(tr_loader))
@@ -317,17 +334,18 @@ def run_training(cfg: dict[str, Any]) -> None:
 
         best_acc = -1.0
         best_path = ckpt_dir / f"{exp_name}_fold{fold}.pt"
+        non_blocking = device.type == "cuda"
 
         for epoch in range(epochs):
-            model.train()
+            train_model.train()
             active_mixup = mixup_fn is not None and (epoch < max(1, epochs - clean_epochs))
             running_loss = 0.0
             n_batches = 0
 
             pbar = tqdm(tr_loader, desc=f"Fold {fold} Ep {epoch + 1:02d}/{epochs}", leave=False)
             for images, targets in pbar:
-                images = images.to(device, non_blocking=True)
-                targets = targets.to(device, non_blocking=True)
+                images = images.to(device, non_blocking=non_blocking)
+                targets = targets.to(device, non_blocking=non_blocking)
 
                 if active_mixup and len(images) % 2 == 0:
                     images, soft_targets = mixup_fn(images, targets)
@@ -338,26 +356,34 @@ def run_training(cfg: dict[str, Any]) -> None:
                     target_for_loss = targets
 
                 optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast(device_type=device.type, enabled=(use_amp and device.type == "cuda")):
-                    outputs = model(images)
+                with get_autocast_context(device, use_amp=use_amp):
+                    outputs = train_model(images)
                     loss = loss_fn(outputs, target_for_loss)
 
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
-                scaler.step(optimizer)
-                scaler.update()
-                scheduler.step()
+                if is_xla:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=2.0)
+                    xm.optimizer_step(optimizer, barrier=True)
+                    scheduler.step()
+                else:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=2.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+                    scheduler.step()
 
                 if ema is not None:
-                    ema.update(model)
+                    ema.update(raw_model)
 
                 running_loss += float(loss.item())
                 n_batches += 1
                 pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}")
 
-            val_acc_raw = _eval_fast(model, va_loader, device, use_amp=use_amp)
-            val_acc_ema = _eval_fast(ema.module, va_loader, device, use_amp=use_amp) if ema is not None else -1.0
+            val_acc_raw = _eval_fast(raw_model, va_loader, device, use_amp=use_amp, xm=xm)
+            val_acc_ema = (
+                _eval_fast(ema.module, va_loader, device, use_amp=use_amp, xm=xm) if ema is not None else -1.0
+            )
 
             if val_acc_ema >= val_acc_raw and ema is not None:
                 epoch_acc = val_acc_ema
@@ -365,13 +391,14 @@ def run_training(cfg: dict[str, Any]) -> None:
                 tag = "EMA"
             else:
                 epoch_acc = val_acc_raw
-                best_state = model.state_dict()
+                best_state = raw_model.state_dict()
                 tag = "RAW"
 
             improved = ""
             if epoch_acc > best_acc:
                 best_acc = epoch_acc
-                torch.save(best_state, best_path)
+                cpu_state = {k: v.detach().cpu() for k, v in best_state.items()}
+                torch.save(cpu_state, best_path)
                 improved = " *BEST*"
 
             print(
@@ -382,15 +409,16 @@ def run_training(cfg: dict[str, Any]) -> None:
             )
 
         # Încărcăm cel mai bun checkpoint și rulăm D4 TTA (8x) pe Val și Test
-        model.load_state_dict(torch.load(best_path, map_location=device, weights_only=True))
-        val_tta_logits = d4_tta_predict(model, va_loader, device, use_amp=use_amp, use_tta=use_tta)
+        raw_model.load_state_dict(torch.load(best_path, map_location="cpu", weights_only=True))
+        raw_model.to(device)
+        val_tta_logits = d4_tta_predict(raw_model, va_loader, device, use_amp=use_amp, use_tta=use_tta, xm=xm)
         fold_tta_acc = float(accuracy_score(y_train[va_idx], np.argmax(val_tta_logits, axis=1)))
         print(f"-> Fold {fold} D4-TTA Accuracy: {fold_tta_acc:.4f} (fără TTA era {best_acc:.4f})")
 
         oof_logits[va_idx] = val_tta_logits
         oof_filled[va_idx] = True
 
-        test_tta_logits = d4_tta_predict(model, test_loader, device, use_amp=use_amp, use_tta=use_tta)
+        test_tta_logits = d4_tta_predict(raw_model, test_loader, device, use_amp=use_amp, use_tta=use_tta, xm=xm)
         test_logits_folds.append(test_tta_logits)
 
         if device.type == "cuda":
@@ -429,7 +457,7 @@ def run_training(cfg: dict[str, Any]) -> None:
             img_size=img_size,
             folds_run=folds_to_run,
             oof_acc=oof_acc,
-            notes=f"tta={use_tta}, mixup={use_mixup}, ema={use_ema}",
+            notes=f"mode={rt['mode']}, tta={use_tta}, mixup={use_mixup}, ema={use_ema}",
         )
         print("\nUrmătorul pas: urcă preds/*.npy pe GitHub (git pull -> git add . -> git commit -> git push).")
     else:
