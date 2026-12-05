@@ -1,0 +1,35 @@
+# Date mari și fișiere de competiție (nu se urcă pe GitHub)
+data/*.npz
+data/sample_submission.csv
+
+# Checkpoint-uri modele și artefacte temporare
+checkpoints/
+submissions/
+preds_dev/
+experiments.csv
+*.pth
+*.pt
+*.ckpt
+*.onnx
+
+# Prompt intern de context AI (păstrat doar local)
+context_antigravity_hackathon_bloodmnist.md
+
+# Python & Jupyter
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Păstrăm explicit structura și fișierele partajate între membri
+!data/.gitkeep
+!data/folds.csv
+!preds/.gitkeep
+!preds/*.npy

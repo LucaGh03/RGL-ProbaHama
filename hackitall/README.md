@@ -73,6 +73,18 @@ git push
    *(Scriptul detectează automat datele din `/kaggle/input/...`!)*
 3. Testează mai întâi cu `"folds": [0]`. Dacă scorul e bun, schimbă `"folds": [0, 1, 2, 3, 4]`, rulează din nou, descarcă fișierele `preds/oof_*.npy` și `preds/test_*.npy` din panoul *Output* și urcă-le în repo pe GitHub.
 
+### Schimbare rapidă între Local GPU / Kaggle GPU / Kaggle TPU
+În `CONFIG` (sau prin variabila `DEVICE_MODE`), poți alege:
+- `"auto"` (implicit — detectează singur dacă ești pe laptop, Kaggle GPU sau Kaggle TPU)
+- `"local_gpu"` (GPU NVIDIA local, ex. RTX 4050 6GB)
+- `"kaggle_gpu"` (recomandat pe Kaggle: `P100` sau `T4 x2` cu `DataParallel` automat)
+- `"kaggle_tpu"` (folosește `torch_xla`; pe Kaggle recomandăm GPU în locul TPU pentru PyTorch/`timm`, iar TPU doar dacă rămâi fără cotă de GPU)
+
+Exemplu din terminal / celulă Kaggle fără să editezi codul:
+```bash
+!DEVICE_MODE=kaggle_gpu python src/m2_vit.py
+```
+
 ---
 
 ## 5. Ensembling Final (Omul 3)

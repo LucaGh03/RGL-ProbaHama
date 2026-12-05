@@ -1,0 +1,2 @@
+timestamp,exp_name,model_name,img_size,folds,oof_acc,notes
+2026-12-05 16:33:11,m3_cifar_resnet34_64,cifar_resnet34,64,"0,1,2,3,4",0.98069,recovered_sub
