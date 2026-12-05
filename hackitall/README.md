@@ -1,110 +1,86 @@
-# Hackathon BloodMNIST — Clasificare Celule Sanguine (Proba HAMA)
+# Proba HAMA (BloodMNIST) — Clasificare Multi-Clasă de Celule Sanguine
 
-Repo-ul echipei (3 persoane) pentru competiția **BloodMNIST (28×28 RGB, 8 clase, metrică Accuracy)**.
+Soluție reproductibilă în **PyTorch / `timm` / Albumentations** pentru clasificarea imaginilor microscopice de celule sanguine (**BloodMNIST**, $28 \times 28$ RGB, 8 clase, metrică **Accuracy**).
 
 ---
 
-## 1. Conectare la repo-ul gol de GitHub (o singură dată)
+## Descrierea abordării (pentru predare)
 
-### Cu GitHub Desktop (cel mai simplu pe Windows)
-1. Instalează **GitHub Desktop** și conectează-te cu contul tău.
-2. `File -> Add local repository...` și alege acest folder (`hackitall`).
-3. Dacă întreabă să creeze un repo Git, apasă **Create a repository**, apoi **Publish repository** (sau setează remote-ul spre repo-ul vostru gol de pe GitHub).
-4. Ceilalți 2 membri dau `File -> Clone repository...` pe laptopurile lor.
+Am construit un pipeline reproductibil de 5-Fold Cross-Validation fără data leakage: verificarea duplicatelor prin hash MD5 a identificat 9 imagini duplicate în setul de antrenare (`11.964` imagini), motiv pentru care am generat un split `StratifiedGroupKFold(n_splits=5, random_state=42)` comun în `data/folds.csv`. Pentru a rezolva constrângerea rezoluției mici ($28 \times 28$), am combinat două paradigme complementare: transfer learning cu upsampling bicubic la $224 \times 224$ (`EfficientNetV2-M`, `Swin-Base`, `ConvNeXt-Small`, `DINOv2-Small`) și o arhitectură nativă CIFAR-style fără max-pooling inițial (`CIFAR-ResNet34` la $64 \times 64$). Antrenarea a folosit augmentări $D_4$-invariante (rotații $90^\circ$/arbitrare cu border reflect, flip-uri H/V, ajustări ușoare de luminozitate/contrast fără alterarea culorii granulelor), `AdamW` cu differential learning rate, `CosineAnnealingLR` cu warmup, `MixUp`/`CutMix` dezactivat în ultimele epoci, `Label Smoothing (0.05)` și `ModelEmaV2`. La inferență am aplicat **8× $D_4$ Test-Time Augmentation** pe toate simetriile dihedrale, iar predicțiile finale au fost combinate prin **Temperature Scaling + optimizare convexă SLSQP pe Log-Loss**, validate strict cu **Nested 5-Fold CV** (`0.98596` Nested CV / `0.98638` OOF Accuracy / `0.98472` Public LB).
 
-### Sau din terminal (dacă aveți `git` instalat)
-```bash
-git init -b main
-git add .
-git commit -m "Initial repo skeleton"
-git remote add origin https://github.com/USER_VOSTRU/NUME_REPO.git
-git push -u origin main
+---
+
+## 1. Validare și Date
+
+* **Set de date:** `11.964` imagini Train (`uint8`, $28 \times 28 \times 3$), `5.128` imagini Test, 8 clase (`0`–`7`: *basophil, eosinophil, erythroblast, immature_granulocyte, lymphocyte, monocyte, neutrophil, platelet*).
+* **Control anti-leakage:** [`src/00_eda_folds.py`](src/00_eda_folds.py) calculează hash-ul MD5 al fiecărei imagini, detectează cele 9 duplicate exacte din train și le grupează în același fold folosind `StratifiedGroupKFold` (`data/folds.csv`, seed `42`).
+* **Preprocesare & Augmentări:** upsampling `cv2.INTER_CUBIC` ($64 \times 64$ sau $224 \times 224$), `RandomRotate90`, `HorizontalFlip`, `VerticalFlip`, `Rotate(±45°, BORDER_REFLECT_101)`, `RandomBrightnessContrast(0.1)` (păstrând fidelitatea colorației celulare).
+
+---
+
+## 2. Modele Antrenate (5-Fold + 8× $D_4$ TTA) & Rezultate
+
+| Experiment | Arhitectură (`timm` / nativ) | Rezoluție | OOF Accuracy (N=11.964) | Temp. `T` | NLL Calibrat | Pondere Ensemble #1 |
+|---|---|---:|---:|---:|---:|---:|
+| `c4_effnetv2m_224` | `tf_efficientnetv2_m.in21k_ft_in1k` | 224×224 | **0.98479** | 0.633 | 0.05534 | **0.4846** |
+| `m2_swin_base_224` | `swin_base_patch4_window7_224` | 224×224 | **0.98395** | 0.716 | 0.06680 | **0.2376** |
+| `m1_convnext_small_224` | `convnext_small.fb_in22k_ft_in1k` | 224×224 | **0.98337** | 0.752 | 0.06999 | **0.0768** |
+| `m3_cifar_resnet34_64` | `cifar_resnet34` (stem 3×3, stride 1) | 64×64 | **0.98069** | 0.658 | 0.06466 | **0.2011** |
+| `m4_dinov2_small_224` | `vit_small_patch14_dinov2.lvd142m` | 224×224 | **0.97693** | 0.728 | 0.08185 | 0.0000 |
+
+### Submisii Finale (Temp-Scaled Nested 5-Fold CV SLSQP)
+
+| Submisie | Modele incluse | Nested 5-Fold CV Acc | Nested NLL | Full OOF Acc | Public LB |
+|---|---|---:|---:|---:|---:|
+| `submission_ensemble_best_cv.csv` *(și `submission_ensemble.csv`)* | `c4_effnetv2m` + `m2_swin_base` + `m3_cifar_resnet34` + `m1_convnext_small` | **0.98596** | **0.04971** | **0.98638** | **0.98472** |
+| `submission_ensemble_top_models.csv` | `c4_effnetv2m` (0.5750) + `m2_swin_base` (0.2832) + `m1_convnext_small` (0.1418) | **0.98613** | 0.05073 | 0.98629 | 0.98442 |
+
+---
+
+## 3. Structura Proiectului
+
+```text
+hackitall/
+├── requirements.txt          # Dependențe Python
+├── data/
+│   └── folds.csv             # Split 5-Fold StratifiedGroupKFold (seed=42)
+├── preds/                    # Predicții OOF (11964, 8) și Test (5128, 8) cu D4 TTA
+├── src/
+│   ├── utils.py              # seed_everything, detectare runtime/date, D4 TTA, validator submisie
+│   ├── trainer.py            # Engine comun de antrenare (AMP, EMA, MixUp/CutMix, cosine warmup)
+│   ├── 00_eda_folds.py       # EDA rapid, verificare duplicate MD5 și generare folds.csv
+│   ├── m1_cnn.py             # Config & antrenare ConvNeXt-Small (224x224)
+│   ├── m2_vit.py             # Config & antrenare Swin-Base (224x224)
+│   ├── m3_native.py          # Config & antrenare CIFAR-ResNet34 (64x64)
+│   ├── m4_dinov2.py          # Config & antrenare DINOv2-Small (224x224)
+│   ├── ensemble.py           # Temperature Scaling + Nested 5-Fold CV SLSQP + Meta-Stacking
+│   └── ensemble_v1.py        # Versiunea inițială de ensembling (Nelder-Mead)
+└── README.md
 ```
 
 ---
 
-## 2. Regula de aur pe GitHub (ZERO conflicte între 3 persoane)
+## 4. Reproducere pas cu pas
 
-Fiecare membru editează **DOAR** fișierul cu prefixul lui:
-- **Omul 1 (CNN-uri moderne):** editează doar `src/m1_cnn.py`
-- **Omul 2 (ViT / Swin / DINOv2):** editează doar `src/m2_vit.py`
-- **Omul 3 (Native 64×64 + Ensemble):** editează doar `src/m3_native.py` și rulează `src/ensemble.py`
-
-Când termini un run complet pe 5 fold-uri, folosești **mereu** aceste 4 comenzi (sau butoanele *Pull → Commit → Push* din GitHub Desktop):
-```bash
-git pull
-git add .
-git commit -m "m1 convnext_small cv=0.9750"
-git push
-```
-> Fișierele mari (`*.npz`, `checkpoints/*.pt`, `submissions/*.csv`) sunt blocate automat de `.gitignore` ca să nu strice GitHub-ul. Se urcă doar codul, `data/folds.csv` și predicțiile mici `preds/*.npy`.
-
----
-
-## 3. Pașii de start (Ora 0 – 1)
-
-1. **Instalare pachete (pe GPU local):**
+1. **Instalare dependențe:**
    ```bash
    pip install -r requirements.txt
    ```
-2. **Punerea datelor:** Descarcă de pe Kaggle `train.npz`, `test.npz` și `sample_submission.csv` și pune-le în folderul `data/`.
-3. **Generare `folds.csv` (DOAR Omul 1, o singură dată!):**
+2. **Plasare date:** copiați `train.npz`, `test.npz` și `sample_submission.csv` în `data/`.
+3. **Generare fold-uri (dacă nu folosiți `data/folds.csv` inclus):**
    ```bash
    python src/00_eda_folds.py
    ```
-   Apoi urcă `data/folds.csv` pe GitHub (`git add data/folds.csv`, `commit`, `push`), iar ceilalți 2 membri dau `git pull`.
-4. **Primul Baseline (Omul 3):**
+4. **Antrenare modele (5-Fold + 8× $D_4$ TTA, cu auto-detecție `local_gpu` / `kaggle_gpu` / `kaggle_tpu`):**
    ```bash
-   python src/m3_native.py
+   python src/m3_native.py    # CIFAR-ResNet34 (64x64)
+   python src/m1_cnn.py       # ConvNeXt-Small (224x224)
+   python src/m2_vit.py       # Swin-Base (224x224) — pe Kaggle: DEVICE_MODE=kaggle_gpu
+   python src/m4_dinov2.py    # DINOv2-Small (224x224)
    ```
-   Salvează automat `preds/oof_m3_cifar_resnet34_64.npy`, `preds/test_m3_cifar_resnet34_64.npy` și `submissions/sub_m3_cifar_resnet34_64.csv` (validat automat!). Încărcați acest CSV pe Kaggle pentru a verifica pipeline-ul cap-coadă.
-
----
-
-## 4. Cum rulăm pe Kaggle Notebooks (dacă cineva nu are GPU local)
-
-1. Deschide un Notebook nou pe Kaggle din pagina competiției (`Settings -> Accelerator -> GPU T4 x2` sau `P100` + `Internet -> ON`).
-2. În prima celulă, clonează repo-ul și rulează scriptul tău:
+   Pentru `c4_effnetv2m_224` (`tf_efficientnetv2_m.in21k_ft_in1k`, $224 \times 224$, `epochs=15`, `batch_size=32`/`64`, `lr=5e-4`, `backbone_lr_mult=0.2`, `folds=[0,1,2,3,4]`), rulați `run_training(CONFIG)` via `src/trainer.py`.
+5. **Ensembling & generare submisii validate:**
    ```bash
-   !git clone https://github.com/USER_VOSTRU/NUME_REPO.git repo
-   %cd repo
-   !python src/m2_vit.py
+   python src/ensemble.py
    ```
-   *(Scriptul detectează automat datele din `/kaggle/input/...`!)*
-3. Testează mai întâi cu `"folds": [0]`. Dacă scorul e bun, schimbă `"folds": [0, 1, 2, 3, 4]`, rulează din nou, descarcă fișierele `preds/oof_*.npy` și `preds/test_*.npy` din panoul *Output* și urcă-le în repo pe GitHub.
-
-### Schimbare rapidă între Local GPU / Kaggle GPU / Kaggle TPU
-În `CONFIG` (sau prin variabila `DEVICE_MODE`), poți alege:
-- `"auto"` (implicit — detectează singur dacă ești pe laptop, Kaggle GPU sau Kaggle TPU)
-- `"local_gpu"` (GPU NVIDIA local, ex. RTX 4050 6GB)
-- `"kaggle_gpu"` (recomandat pe Kaggle: `P100` sau `T4 x2` cu `DataParallel` automat)
-- `"kaggle_tpu"` (folosește `torch_xla`; pe Kaggle recomandăm GPU în locul TPU pentru PyTorch/`timm`, iar TPU doar dacă rămâi fără cotă de GPU)
-
-Exemplu din terminal / celulă Kaggle fără să editezi codul:
-```bash
-!DEVICE_MODE=kaggle_gpu python src/m2_vit.py
-```
-
----
-
-## 5. Ensembling Final (Omul 3)
-
-După ce aveți mai multe perechi `oof_*.npy` + `test_*.npy` în `preds/` (dați `git pull` să le aveți pe toate):
-```bash
-python src/ensemble.py
-```
-Generează `submissions/submission_ensemble.csv`, optimizează ponderile cu Nested CV (fără overfitting) și afișează matricea de confuzie.
-
----
-
-## 6. Evidența experimentelor & Descriere finală (de completat la final)
-
-| Experiment | Model | Rezoluție | OOF Accuracy (5-Fold + D4 TTA) | Public LB |
-|---|---|---|---|---|
-| `m3_cifar_resnet34_64` | `cifar_resnet34` | 64×64 | _de completat_ | _de completat_ |
-| `m1_convnext_small_224` | `convnext_small` | 224×224 | _de completat_ | _de completat_ |
-| `m2_swin_base_224` | `swin_base` | 224×224 | _de completat_ | _de completat_ |
-| **Ensemble Final** | Blend multi-familie | Multi-res | _de completat_ | _de completat_ |
-
-### Scurtă descriere a abordării (5–10 rânduri pentru predare)
-_(De completat în ultimele 30 de minute cu modelele finale, scorul CV și ponderile din `ensemble.py`.)_
+   Generează și validează strict (coloane `id,label`, aliniere la `sample_submission.csv`, 5.128 rânduri, valori întregi `0–7`, fără NaN) fișierele din `submissions/`.
