@@ -40,7 +40,8 @@ CONFIG = {
     "use_ema": True,
     "use_tta": True,  # D4 Test-Time Augmentation (8x)
     # Mai întâi testează rapid pe [0]. Dacă scorul e bun, pune [0, 1, 2, 3, 4]!
-    "folds": [0],
+    "folds": [0, 1, 2, 3, 4],
+    "skip_trained_folds": True,  # sare peste fold-urile deja salvate în checkpoints/
     "seed": 42,
 }
 

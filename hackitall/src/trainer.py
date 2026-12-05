@@ -224,6 +224,7 @@ def run_training(cfg: dict[str, Any]) -> None:
     use_tta: bool = bool(cfg.get("use_tta", True))
     use_amp: bool = bool(cfg.get("use_amp", True))
     folds_to_run: list[int] = list(cfg.get("folds", [0]))
+    skip_trained_folds: bool = bool(cfg.get("skip_trained_folds", False))
     pretrained: bool = bool(cfg.get("pretrained", True))
     num_workers = int(cfg.get("num_workers", rt["num_workers"]))
 
@@ -295,125 +296,137 @@ def run_training(cfg: dict[str, Any]) -> None:
             pin_memory=pin_memory,
         )
 
-        raw_model, _, _ = build_model(
-            model_name,
-            num_classes=num_classes,
-            pretrained=pretrained,
-            drop_path_rate=drop_path_rate,
-        )
-        raw_model.to(device)
-
-        ema = ModelEmaV2(raw_model, decay=ema_decay, device=device) if use_ema else None
-        train_model: nn.Module = nn.DataParallel(raw_model) if use_dp else raw_model
-        param_groups = get_param_groups(raw_model, lr=lr, backbone_lr_mult=backbone_lr_mult, weight_decay=weight_decay)
-        optimizer = torch.optim.AdamW(param_groups)
-
-        steps_per_epoch = max(1, len(tr_loader))
-        scheduler = _build_scheduler(
-            optimizer,
-            total_steps=epochs * steps_per_epoch,
-            warmup_steps=warmup_epochs * steps_per_epoch,
-        )
-        scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and device.type == "cuda"))
-
-        mixup_fn = (
-            Mixup(
-                mixup_alpha=mixup_alpha,
-                cutmix_alpha=cutmix_alpha,
-                prob=mixup_prob,
-                switch_prob=0.5,
-                mode="batch",
-                label_smoothing=label_smoothing,
-                num_classes=num_classes,
-            )
-            if use_mixup
-            else None
-        )
-        soft_ce = SoftTargetCrossEntropy()
-        hard_ce = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
-
-        best_acc = -1.0
         best_path = ckpt_dir / f"{exp_name}_fold{fold}.pt"
-        non_blocking = device.type == "cuda"
 
-        for epoch in range(epochs):
-            train_model.train()
-            active_mixup = mixup_fn is not None and (epoch < max(1, epochs - clean_epochs))
-            running_loss = 0.0
-            n_batches = 0
-
-            pbar = tqdm(tr_loader, desc=f"Fold {fold} Ep {epoch + 1:02d}/{epochs}", leave=False)
-            for images, targets in pbar:
-                images = images.to(device, non_blocking=non_blocking)
-                targets = targets.to(device, non_blocking=non_blocking)
-
-                if active_mixup and len(images) % 2 == 0:
-                    images, soft_targets = mixup_fn(images, targets)
-                    loss_fn = soft_ce
-                    target_for_loss = soft_targets
-                else:
-                    loss_fn = hard_ce
-                    target_for_loss = targets
-
-                optimizer.zero_grad(set_to_none=True)
-                with get_autocast_context(device, use_amp=use_amp):
-                    outputs = train_model(images)
-                    loss = loss_fn(outputs, target_for_loss)
-
-                if is_xla:
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=2.0)
-                    xm.optimizer_step(optimizer, barrier=True)
-                    scheduler.step()
-                else:
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=2.0)
-                    scaler.step(optimizer)
-                    scaler.update()
-                    scheduler.step()
-
-                if ema is not None:
-                    ema.update(raw_model)
-
-                running_loss += float(loss.item())
-                n_batches += 1
-                pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}")
-
-            val_acc_raw = _eval_fast(raw_model, va_loader, device, use_amp=use_amp, xm=xm)
-            val_acc_ema = (
-                _eval_fast(ema.module, va_loader, device, use_amp=use_amp, xm=xm) if ema is not None else -1.0
+        if skip_trained_folds and best_path.exists():
+            print(f"[SKIP TRAIN] Am găsit checkpoint-ul salvat: {best_path} -> sar antrenarea și rulez direct D4-TTA!")
+            raw_model, _, _ = build_model(
+                model_name,
+                num_classes=num_classes,
+                pretrained=False,
+                drop_path_rate=drop_path_rate,
             )
-
-            if val_acc_ema >= val_acc_raw and ema is not None:
-                epoch_acc = val_acc_ema
-                best_state = ema.module.state_dict()
-                tag = "EMA"
-            else:
-                epoch_acc = val_acc_raw
-                best_state = raw_model.state_dict()
-                tag = "RAW"
-
-            improved = ""
-            if epoch_acc > best_acc:
-                best_acc = epoch_acc
-                cpu_state = {k: v.detach().cpu() for k, v in best_state.items()}
-                torch.save(cpu_state, best_path)
-                improved = " *BEST*"
-
-            print(
-                f"  Ep {epoch + 1:02d}/{epochs} | loss={running_loss / max(1, n_batches):.4f} "
-                f"| val_raw={val_acc_raw:.4f}"
-                + (f" | val_ema={val_acc_ema:.4f}" if ema is not None else "")
-                + f" ({tag}){improved}"
+            best_acc = None
+        else:
+            raw_model, _, _ = build_model(
+                model_name,
+                num_classes=num_classes,
+                pretrained=pretrained,
+                drop_path_rate=drop_path_rate,
             )
+            raw_model.to(device)
+
+            ema = ModelEmaV2(raw_model, decay=ema_decay, device=device) if use_ema else None
+            train_model: nn.Module = nn.DataParallel(raw_model) if use_dp else raw_model
+            param_groups = get_param_groups(raw_model, lr=lr, backbone_lr_mult=backbone_lr_mult, weight_decay=weight_decay)
+            optimizer = torch.optim.AdamW(param_groups)
+
+            steps_per_epoch = max(1, len(tr_loader))
+            scheduler = _build_scheduler(
+                optimizer,
+                total_steps=epochs * steps_per_epoch,
+                warmup_steps=warmup_epochs * steps_per_epoch,
+            )
+            scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and device.type == "cuda"))
+
+            mixup_fn = (
+                Mixup(
+                    mixup_alpha=mixup_alpha,
+                    cutmix_alpha=cutmix_alpha,
+                    prob=mixup_prob,
+                    switch_prob=0.5,
+                    mode="batch",
+                    label_smoothing=label_smoothing,
+                    num_classes=num_classes,
+                )
+                if use_mixup
+                else None
+            )
+            soft_ce = SoftTargetCrossEntropy()
+            hard_ce = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+
+            best_acc = -1.0
+            non_blocking = device.type == "cuda"
+
+            for epoch in range(epochs):
+                train_model.train()
+                active_mixup = mixup_fn is not None and (epoch < max(1, epochs - clean_epochs))
+                running_loss = 0.0
+                n_batches = 0
+
+                pbar = tqdm(tr_loader, desc=f"Fold {fold} Ep {epoch + 1:02d}/{epochs}", leave=False)
+                for images, targets in pbar:
+                    images = images.to(device, non_blocking=non_blocking)
+                    targets = targets.to(device, non_blocking=non_blocking)
+
+                    if active_mixup and len(images) % 2 == 0:
+                        images, soft_targets = mixup_fn(images, targets)
+                        loss_fn = soft_ce
+                        target_for_loss = soft_targets
+                    else:
+                        loss_fn = hard_ce
+                        target_for_loss = targets
+
+                    optimizer.zero_grad(set_to_none=True)
+                    with get_autocast_context(device, use_amp=use_amp):
+                        outputs = train_model(images)
+                        loss = loss_fn(outputs, target_for_loss)
+
+                    if is_xla:
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=2.0)
+                        xm.optimizer_step(optimizer, barrier=True)
+                        scheduler.step()
+                    else:
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=2.0)
+                        scaler.step(optimizer)
+                        scaler.update()
+                        scheduler.step()
+
+                    if ema is not None:
+                        ema.update(raw_model)
+
+                    running_loss += float(loss.item())
+                    n_batches += 1
+                    pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}")
+
+                val_acc_raw = _eval_fast(raw_model, va_loader, device, use_amp=use_amp, xm=xm)
+                val_acc_ema = (
+                    _eval_fast(ema.module, va_loader, device, use_amp=use_amp, xm=xm) if ema is not None else -1.0
+                )
+
+                if val_acc_ema >= val_acc_raw and ema is not None:
+                    epoch_acc = val_acc_ema
+                    best_state = ema.module.state_dict()
+                    tag = "EMA"
+                else:
+                    epoch_acc = val_acc_raw
+                    best_state = raw_model.state_dict()
+                    tag = "RAW"
+
+                improved = ""
+                if epoch_acc > best_acc:
+                    best_acc = epoch_acc
+                    cpu_state = {k: v.detach().cpu() for k, v in best_state.items()}
+                    torch.save(cpu_state, best_path)
+                    improved = " *BEST*"
+
+                print(
+                    f"  Ep {epoch + 1:02d}/{epochs} | loss={running_loss / max(1, n_batches):.4f} "
+                    f"| val_raw={val_acc_raw:.4f}"
+                    + (f" | val_ema={val_acc_ema:.4f}" if ema is not None else "")
+                    + f" ({tag}){improved}"
+                )
 
         # Încărcăm cel mai bun checkpoint și rulăm D4 TTA (8x) pe Val și Test
         raw_model.load_state_dict(torch.load(best_path, map_location="cpu", weights_only=True))
         raw_model.to(device)
         val_tta_logits = d4_tta_predict(raw_model, va_loader, device, use_amp=use_amp, use_tta=use_tta, xm=xm)
         fold_tta_acc = float(accuracy_score(y_train[va_idx], np.argmax(val_tta_logits, axis=1)))
-        print(f"-> Fold {fold} D4-TTA Accuracy: {fold_tta_acc:.4f} (fără TTA era {best_acc:.4f})")
+        acc_note = " (din checkpoint salvat)" if best_acc is None else f" (fără TTA era {best_acc:.4f})"
+        print(f"-> Fold {fold} D4-TTA Accuracy: {fold_tta_acc:.4f}{acc_note}")
 
         oof_logits[va_idx] = val_tta_logits
         oof_filled[va_idx] = True
