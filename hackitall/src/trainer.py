@@ -88,6 +88,7 @@ def build_model(
     num_classes: int = 8,
     pretrained: bool = True,
     drop_path_rate: float = 0.1,
+    img_size: int | None = None,
 ) -> tuple[nn.Module, tuple[float, ...], tuple[float, ...]]:
     """Creează modelul din timm sau o variantă CIFAR-style pentru rezoluții mici (28x28 / 64x64)."""
     cifar_resnet_map = {
@@ -106,15 +107,29 @@ def build_model(
         model.features.conv0 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
         model.features.pool0 = nn.Identity()
     else:
-        try:
-            model = timm.create_model(
-                model_name,
-                pretrained=pretrained,
-                num_classes=num_classes,
-                drop_path_rate=drop_path_rate,
-            )
-        except TypeError:
-            model = timm.create_model(model_name, pretrained=pretrained, num_classes=num_classes)
+        kw_candidates: list[dict[str, Any]] = []
+        if img_size is not None:
+            kw_candidates.append({"drop_path_rate": drop_path_rate, "img_size": img_size})
+        kw_candidates.append({"drop_path_rate": drop_path_rate})
+        if img_size is not None:
+            kw_candidates.append({"img_size": img_size})
+        kw_candidates.append({})
+
+        model = None
+        last_err: Exception | None = None
+        for extra_kw in kw_candidates:
+            try:
+                model = timm.create_model(
+                    model_name,
+                    pretrained=pretrained,
+                    num_classes=num_classes,
+                    **extra_kw,
+                )
+                break
+            except TypeError as exc:
+                last_err = exc
+        if model is None:
+            raise last_err if last_err is not None else RuntimeError(f"Nu am putut crea modelul {model_name}")
 
     data_cfg = resolve_model_data_config(model)
     mean = tuple(float(x) for x in data_cfg.get("mean", (0.485, 0.456, 0.406)))
@@ -247,7 +262,13 @@ def run_training(cfg: dict[str, Any]) -> None:
     num_classes = 8
 
     # Obținem mean/std pentru model
-    tmp_model, mean, std = build_model(model_name, num_classes=num_classes, pretrained=False, drop_path_rate=drop_path_rate)
+    tmp_model, mean, std = build_model(
+        model_name,
+        num_classes=num_classes,
+        pretrained=False,
+        drop_path_rate=drop_path_rate,
+        img_size=img_size,
+    )
     del tmp_model
 
     train_tf = get_transforms(img_size, mean, std, is_train=True)
@@ -305,6 +326,7 @@ def run_training(cfg: dict[str, Any]) -> None:
                 num_classes=num_classes,
                 pretrained=False,
                 drop_path_rate=drop_path_rate,
+                img_size=img_size,
             )
             best_acc = None
         else:
@@ -313,6 +335,7 @@ def run_training(cfg: dict[str, Any]) -> None:
                 num_classes=num_classes,
                 pretrained=pretrained,
                 drop_path_rate=drop_path_rate,
+                img_size=img_size,
             )
             raw_model.to(device)
 
