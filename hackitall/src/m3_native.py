@@ -13,6 +13,8 @@ if str(ROOT) not in sys.path:
 from src.trainer import run_training
 
 CONFIG = {
+    # Unde rulează codul: "auto" | "local_gpu" | "kaggle_gpu" | "kaggle_tpu"
+    "device_mode": "auto",
     # Nume unic al experimentului (determină numele fișierelor din preds/)
     "exp_name": "m3_cifar_resnet34_64",
     # Alte modele recomandate după baseline:
@@ -22,6 +24,11 @@ CONFIG = {
     "model_name": "cifar_resnet34",
     "img_size": 64,
     "batch_size": 128,
+    "batch_size_by_mode": {
+        "local_gpu": 128,
+        "kaggle_gpu": 256,
+        "kaggle_tpu": 256,
+    },
     "epochs": 25,
     "warmup_epochs": 2,
     "clean_epochs": 4,
