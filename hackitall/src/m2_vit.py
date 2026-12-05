@@ -12,6 +12,8 @@ if str(ROOT) not in sys.path:
 from src.trainer import run_training
 
 CONFIG = {
+    # Unde rulează codul: "auto" | "local_gpu" | "kaggle_gpu" | "kaggle_tpu"
+    "device_mode": "auto",
     # Nume unic al experimentului (determină numele fișierelor din preds/)
     "exp_name": "m2_swin_base_224",
     # Alte modele excelente din familii diferite:
@@ -20,7 +22,12 @@ CONFIG = {
     # - "swin_small_patch4_window7_224" (mai rapid dacă vrei iterație scurtă)
     "model_name": "swin_base_patch4_window7_224",
     "img_size": 224,
-    "batch_size": 32,  # dacă primești CUDA OutOfMemory, scade la 16
+    "batch_size": 16,
+    "batch_size_by_mode": {
+        "local_gpu": 16,   # RTX 4050 6GB VRAM
+        "kaggle_gpu": 32,  # Kaggle P100 / T4x2
+        "kaggle_tpu": 32,
+    },
     "epochs": 15,
     "warmup_epochs": 2,
     "clean_epochs": 3,
